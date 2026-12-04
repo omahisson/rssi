@@ -100,6 +100,7 @@ let macProbeAtual = MAC_PROBE_INICIAL;
 let servidorHTTPIniciado = false;
 let gravacaoAtual = null;
 let intervaloGravacao = null;
+let finalizandoGravacao = false;
 
 const dispositivosLocalizacao = new Map();
 const ultimasLocalizacoes = new Map();
@@ -433,7 +434,7 @@ export function adicionarLeituraRSSI(frame) {
   ancora.ultimaLeituraMs = Date.now();
   ancora.ultimaLeituraIso = frame.recebidoEm ?? agoraIso();
 
-  if (gravacaoAtual && !gravacaoAtual.pausada) {
+  if (gravacaoAtual && !gravacaoAtual.pausada && !finalizandoGravacao) {
     gravacaoAtual.frames.push({
       decorridoMs: calcularDecorridoGravacao(),
       frame: {
@@ -633,7 +634,7 @@ function calcularDecorridoGravacao(agora = Date.now()) {
 }
 
 function registrarAmostraGravacao() {
-  if (!gravacaoAtual || gravacaoAtual.pausada) {
+  if (!gravacaoAtual || gravacaoAtual.pausada || finalizandoGravacao) {
     return;
   }
 
@@ -720,10 +721,14 @@ async function pararGravacao() {
   if (!gravacaoAtual) {
     throw new Error("Não existe gravação em andamento.");
   }
+  if (finalizandoGravacao) {
+    throw new Error("A gravação já está sendo salva.");
+  }
 
   clearInterval(intervaloGravacao);
   intervaloGravacao = null;
   registrarAmostraGravacao();
+  finalizandoGravacao = true;
 
   const finalizadoEmMs = Date.now();
   const gravacaoFinalizada = {
@@ -742,15 +747,16 @@ async function pararGravacao() {
     `${gravacaoFinalizada.id}.json`
   );
 
-  await fs.writeFile(
-    caminho,
-    `${JSON.stringify(gravacaoFinalizada, null, 2)}\n`,
-    "utf8"
-  );
-
-  gravacaoAtual = null;
-
-  return resumirGravacao(gravacaoFinalizada);
+  try {
+    await salvarArquivoGravacao(caminho, gravacaoFinalizada);
+    gravacaoAtual = null;
+    return resumirGravacao(gravacaoFinalizada);
+  } catch (erro) {
+    intervaloGravacao = setInterval(registrarAmostraGravacao, 500);
+    throw erro;
+  } finally {
+    finalizandoGravacao = false;
+  }
 }
 
 function resumirGravacao(gravacao) {
@@ -799,11 +805,7 @@ async function obterGravacao(caminho) {
   }
 }
 
-async function renomearGravacao(caminho, nome) {
-  const gravacao = await obterGravacao(caminho);
-  if (!gravacao) return null;
-
-  gravacao.nome = nome;
+async function salvarArquivoGravacao(caminho, gravacao) {
   const temporario = `${caminho}.tmp`;
 
   try {
@@ -813,7 +815,14 @@ async function renomearGravacao(caminho, nome) {
     await fs.rm(temporario, { force: true }).catch(() => {});
     throw erro;
   }
+}
 
+async function renomearGravacao(caminho, nome) {
+  const gravacao = await obterGravacao(caminho);
+  if (!gravacao) return null;
+
+  gravacao.nome = nome;
+  await salvarArquivoGravacao(caminho, gravacao);
   return resumirGravacao(gravacao);
 }
 
@@ -838,7 +847,10 @@ const servidorHTTP = http.createServer(async (req, res) => {
 
     if (req.method === "GET" && url.pathname === "/api/estado") {
       const macSolicitado = normalizarMac(url.searchParams.get("mac"));
-      responderJson(res, 200, montarEstadoAtual(macSolicitado ?? macProbeAtual));
+      responderJson(res, 200, {
+        ...montarEstadoAtual(macSolicitado ?? macProbeAtual),
+        quantidadeFramesGravacao: gravacaoAtual?.frames.length ?? null,
+      });
       return;
     }
 
@@ -994,7 +1006,8 @@ const servidorHTTP = http.createServer(async (req, res) => {
       : erro.message;
     const status =
       mensagem.includes("gravação em andamento") ||
-      mensagem.includes("Não existe gravação")
+      mensagem.includes("Não existe gravação") ||
+      mensagem === "A gravação já está sendo salva."
         ? 409
         : 500;
 
