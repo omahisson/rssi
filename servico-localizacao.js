@@ -60,7 +60,7 @@ const MARGEM_MAPA_METROS = 2;
 const A = -51.3;
 const n = 3.0;
 
-const NUM_LEITURAS_RSSI = 10;
+const NUM_LEITURAS_RSSI = 4;
 
 
 // =====================================================
@@ -426,7 +426,6 @@ export function adicionarLeituraRSSI(frame) {
   const ancora = dispositivo.ancoras.get(frame.identificadorAncora);
   ancora.historicoRSSI.push(frame.rssi);
 
-  // Mantém somente as últimas 10 leituras.
   if (ancora.historicoRSSI.length > NUM_LEITURAS_RSSI) {
     ancora.historicoRSSI.shift();
   }
