@@ -103,6 +103,7 @@ let intervaloGravacao = null;
 
 const dispositivosLocalizacao = new Map();
 const ultimasLocalizacoes = new Map();
+const gravacoesEmAlteracao = new Set();
 
 
 // =====================================================
@@ -785,13 +786,8 @@ async function listarGravacoes() {
   );
 }
 
-async function obterGravacao(id) {
-  if (!/^[0-9TZ-]+$/.test(id)) {
-    return null;
-  }
-
+async function obterGravacao(caminho) {
   try {
-    const caminho = path.join(diretorioGravacoes, `${id}.json`);
     const conteudo = await fs.readFile(caminho, "utf8");
     return JSON.parse(conteudo);
   } catch (erro) {
@@ -803,6 +799,24 @@ async function obterGravacao(id) {
   }
 }
 
+async function renomearGravacao(caminho, nome) {
+  const gravacao = await obterGravacao(caminho);
+  if (!gravacao) return null;
+
+  gravacao.nome = nome;
+  const temporario = `${caminho}.tmp`;
+
+  try {
+    await fs.writeFile(temporario, `${JSON.stringify(gravacao, null, 2)}\n`, "utf8");
+    await fs.rename(temporario, caminho);
+  } catch (erro) {
+    await fs.rm(temporario, { force: true }).catch(() => {});
+    throw erro;
+  }
+
+  return resumirGravacao(gravacao);
+}
+
 
 // =====================================================
 // SERVIDOR HTTP PARA A INTERFACE REACT
@@ -810,7 +824,7 @@ async function obterGravacao(id) {
 
 const servidorHTTP = http.createServer(async (req, res) => {
   res.setHeader("Access-Control-Allow-Origin", "*");
-  res.setHeader("Access-Control-Allow-Methods", "GET, POST, PUT, OPTIONS");
+  res.setHeader("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS");
   res.setHeader("Access-Control-Allow-Headers", "Content-Type");
 
   if (req.method === "OPTIONS") {
@@ -898,16 +912,72 @@ const servidorHTTP = http.createServer(async (req, res) => {
       return;
     }
 
-    if (req.method === "GET" && url.pathname.startsWith("/api/gravacoes/")) {
-      const id = decodeURIComponent(url.pathname.slice("/api/gravacoes/".length));
-      const gravacao = await obterGravacao(id);
+    const prefixoGravacoes = "/api/gravacoes/";
+    if (url.pathname.startsWith(prefixoGravacoes) && ["GET", "PATCH", "DELETE"].includes(req.method)) {
+      const id = decodeURIComponent(url.pathname.slice(prefixoGravacoes.length));
 
-      if (!gravacao) {
+      if (!/^[0-9TZ-]+$/.test(id)) {
         responderJson(res, 404, { erro: "Gravação não encontrada." });
         return;
       }
 
-      responderJson(res, 200, gravacao);
+      const caminho = path.join(diretorioGravacoes, `${id}.json`);
+      if (req.method === "GET") {
+        const gravacao = await obterGravacao(caminho);
+        if (gravacao) {
+          responderJson(res, 200, gravacao);
+        } else {
+          responderJson(res, 404, { erro: "Gravação não encontrada." });
+        }
+        return;
+      }
+
+      const origem = req.headers.origin;
+      if (origem && !/^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(?::\d+)?$/.test(origem)) {
+        responderJson(res, 403, { erro: "Abra a interface no computador do servidor para alterar gravações." });
+        return;
+      }
+
+      let nome;
+      if (req.method === "PATCH") {
+        let corpo;
+        try {
+          corpo = await lerCorpoJson(req);
+        } catch (erro) {
+          if (!(erro instanceof SyntaxError)) throw erro;
+
+          responderJson(res, 400, { erro: "JSON inválido." });
+          return;
+        }
+
+        nome = typeof corpo?.nome === "string" ? corpo.nome.trim() : "";
+        if (!nome) {
+          responderJson(res, 400, { erro: "Informe um nome para a gravação." });
+          return;
+        }
+      }
+
+      if (gravacaoAtual?.id === id || gravacoesEmAlteracao.has(id)) {
+        responderJson(res, 409, { erro: "Esta gravação está em uso. Tente novamente quando a operação terminar." });
+        return;
+      }
+
+      gravacoesEmAlteracao.add(id);
+      try {
+        if (req.method === "DELETE") {
+          await fs.rm(caminho, { force: true });
+          responderJson(res, 200, { id });
+        } else {
+          const gravacao = await renomearGravacao(caminho, nome);
+          if (gravacao) {
+            responderJson(res, 200, gravacao);
+          } else {
+            responderJson(res, 404, { erro: "Gravação não encontrada." });
+          }
+        }
+      } finally {
+        gravacoesEmAlteracao.delete(id);
+      }
       return;
     }
 
